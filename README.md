@@ -9,25 +9,26 @@ zone clustering, a per-zone, per-hour demand model served by a FastAPI
 service and compared against naive baselines, a deployment strategy, and
 an A/B test design to evaluate it in production.
 
-The API takes a zone, an hour and an optional date, and passes the day of
-week to the model. The committed model was trained before day of week was
-added and ignores it, so it still learns a fixed demand profile per zone
-and hour: it predicts within 0.03 rides of the zone × hour training mean.
-A simple zone × hour × weekday average beats it by 21%
-([Baselines](#baselines)). The training code now uses day of week; a model
-trained with it on current TLC data is the next step ([Status](#status)).
+The API takes a zone, an hour and an optional date. The served model is
+trained on the latest 12 months of NYC TLC yellow taxi data (through October
+2026) and uses the day of week. On two held-out months its error is 39%
+below a plain zone × hour average, and equal to a zone × hour × weekday
+average to within 0.1 rides: it has learned a weekday profile per zone and
+hour, and does not beat one ([Baselines](#baselines)).
 
 This started as a data-science take-home exercise for a ride-hailing
 company, built against ride data they provided for a specific city.
 Reusing a company's exact interview prompt and dataset publicly isn't
 appropriate, so this is a full rebuild: the same methodology, applied
-honestly end-to-end to the public Kaggle
+honestly end-to-end to public data. The notebook uses the Kaggle
 ["New York City Taxi Trip Duration"](https://www.kaggle.com/c/nyc-taxi-trip-duration/data)
-dataset (1.46M trips, raw pickup/dropoff coordinates + timestamps — the
-same shape as the original data). One structural difference: the original
-dataset included a monetary `ride_value` field; this public one doesn't
-include fares, so `ride_duration_min` stands in as the analogous per-ride
-signal throughout.
+dataset (1.46M trips from 2016, raw pickup/dropoff coordinates + timestamps
+— the same shape as the original data). The service has since moved to the
+[TLC's monthly yellow taxi trip records](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page),
+which are current and keep arriving. One structural difference: the
+original dataset included a monetary `ride_value` field; the Kaggle one
+doesn't include fares, so `ride_duration_min` stands in as the analogous
+per-ride signal throughout.
 
 ## Contents
 
@@ -123,9 +124,10 @@ run end-to-end against the real dataset (not copy-pasted conclusions):
   (naive rolling-mean, Holt-Winters ETS). That extension reports ~20% lower
   MAE (3.688 vs. 4.626), but it adds `day_of_week` together with the lag
   and rolling features, so the gain is confounded: a plain zone × hour ×
-  weekday average with no lags already reaches MAE 3.597 on the service's
-  test split (see [Baselines](#baselines)). Most of that gain is day of
-  week, which needs a date input, not a stateful service.
+  weekday average with no lags already reached MAE 3.597 on the service's
+  2016 test split, against 4.558 for the model served at the time. Most of
+  that gain is day of week, which needs a date input, not a stateful
+  service — and is what the service's model now uses.
 - **Weather & holiday features** — a second notebook-only extension,
   motivated by the Winter Storm Jonas crash above. Adding daily weather
   (Open-Meteo) plus a US federal holiday flag makes the model *worse*
@@ -147,14 +149,11 @@ run end-to-end against the real dataset (not copy-pasted conclusions):
 
 ## The production service
 
-> **Served model is still the 2016 one.** Ingestion and rolling-window
-> training on current NYC TLC yellow taxi data, day of week as a feature,
-> MLflow tracking with registry promotion, and a DVC pipeline are merged
-> on `main`, but no model has been trained on TLC data yet. Everything in
-> this section, its metrics, the baselines and the curl outputs describe
-> the committed `models/model.joblib`, trained on the first 145 days of the
-> 2016 Kaggle data, without day of week. Running `ride-demand-train`
-> replaces that file — see [Running the service](#running-the-service).
+> **Two datasets, two scales.** The notebook and the key finding above use
+> the 2016 Kaggle sample, about 16 rides per zone, hour and day. The service
+> is trained on the full TLC yellow taxi records, about 280. Its errors are
+> an order of magnitude larger in rides and are not comparable with the
+> notebook's: compare percentages, not rides.
 
 [`src/ride_demand_forecasting/`](src/ride_demand_forecasting/) ports the
 notebook's data/feature/model logic into a real package backing a FastAPI
@@ -164,8 +163,10 @@ exploratory record):
 
 - **Spatial leakage**: the notebook fits its pickup-zone KMeans on
   train+test coordinates combined. [`train.py`](src/ride_demand_forecasting/train.py)
-  fits it on **train-only** coordinates, then assigns zones to the test set
-  with the already-fitted model.
+  fits it on the **training window only**, then assigns zones to the test
+  month with the already-fitted model. TLC records carry taxi zone IDs
+  rather than coordinates, so it clusters the 263 taxi zone centre points,
+  weighted by how many pickups each had.
 - **Circular features**: the notebook trains on `avg_ride_duration_min` /
   `avg_ride_distance` as if they were known ahead of time — but those are
   outcomes of rides that haven't happened yet, so a real caller can't
@@ -174,73 +175,53 @@ exploratory record):
   from training data, and the service uses that internally — the API only
   needs `pickup_zone` (or raw `lat`/`lng`, mapped to a zone via the
   persisted KMeans model), `hour` and, optionally, `date`.
-- **`k=20` zones and LightGBM hyperparameters from the notebook**: `k=20`
-  is where the silhouette score peaked on the 2016 Kaggle data (it has not
-  been re-checked on TLC data), and the hyperparameters come from the
-  notebook's "Model Validation" search. The committed model was trained on
-  zone and hour only, so it can only learn a fixed value per zone and hour,
-  and in practice it reproduces the zone × hour training mean. Training now
-  adds day of week (`FEATURE_ORDER` in `config.py`); the service always
-  passes it, and a model trained without it ignores it.
-  `ride-demand-validate-k` and `ride-demand-tune` re-check `k` and the
-  hyperparameters on TLC data; neither has been run on real data yet.
+- **Day of week**: the model's inputs are zone, hour, day of week and that
+  zone-hour lookup. Day of week is the only one that varies within a zone
+  and hour. Without it the model could only reproduce the zone × hour mean,
+  which is exactly what the first served model did
+  ([Before the retrain](#before-the-retrain)).
 - **Day-level training rows**: rather than one pre-averaged number per
   zone-hour for the whole split (a few hundred rows total), training uses
-  one row per `(pickup_zone, hour, date)` — tens of thousands of rows,
-  each a real (noisier) daily observation. This also sidesteps the
+  one row per `(pickup_zone, hour, date)` — 175,200 rows for 20 zones and
+  12 months, each a real (noisier) daily observation, zero-filled so a
+  zone-hour with no pickups counts as zero demand. This also sidesteps the
   train/test window-length mismatch described in the Key Finding above:
   with no aggregation-over-a-variable-length-window step, there's nothing
   left for it to bias.
+- **Evaluated the way it is used**: the TLC publishes about two months
+  late, so the service is always predicting at least that far past its
+  data. Every score below comes from a model trained on a window ending two
+  months before the month it is tested on.
+- **Settings re-checked on TLC data**: window length, zone count and
+  hyperparameters were chosen on March–August 2026 only, which leaves
+  September and October unseen for the reported score
+  ([How the settings were chosen](#how-the-settings-were-chosen)).
 
-Distance is also computed with a vectorized NumPy haversine instead of the
-notebook's row-wise `geopy.distance.geodesic` (city-scale difference is
-<0.5%, and it drops `geopy`/`osmnx`/`geopandas`/`contextily`/`xgboost` from
-the service's runtime dependencies entirely — they stay notebook-only).
-With those changes, the production pipeline evaluates to:
+Trip distance comes straight from the TLC records, so the notebook's
+geodesic and mapping stack (`geopy`, `osmnx`, `geopandas`, `contextily`) and
+`xgboost` stay notebook-only. The production pipeline evaluates to:
 
 | Metric | Value |
 |---|---:|
-| MAE | 4.56 rides/day |
-| RMSE | 6.78 rides/day |
+| MAE | 45.5 rides per zone, hour and day (95% interval 42.6–48.7) |
+| RMSE | 81.3 rides |
+| WAPE (absolute error as a share of all rides) | 16.3% |
 
-(Not directly comparable to the notebook's numbers above — this is a
-day-level metric, measuring error against actual daily counts rather than
-a pre-averaged rate, so it's a noisier, harder target by construction. It
-is directly comparable to the notebook's own day-level comparison, where
-the same LightGBM configuration scores MAE 4.626, RMSE 6.637. Both runs are
-seeded, so the gap is not run-to-run noise; the two pipelines differ, for
-example the service fits its zones on training rows only.)
+Measured on September and October 2026 (61 days, 29,280 rows), each month
+predicted by a model trained on the 12 months ending two months before it.
+The committed model is the same procedure refit on November 2025–October
+2026 (45.4 million pickups), so these numbers describe the procedure, not
+that exact file: there is no later month to test it on yet.
+[`models/metrics.json`](models/metrics.json) holds training's own
+evaluation, which covers October only (MAE 43.96, WAPE 15.1%).
 
-A model artifact trained on the first 145 days of the 2016 data (the
-chronological training split) is committed at
-[`models/model.joblib`](models/model.joblib) (KMeans + `OrdinalEncoder` +
-tuned `LGBMRegressor` + the zone-hour profile lookup), so the API works
-right after cloning — no data download is needed to serve predictions, only
-to retrain.
+That model is committed at [`models/model.joblib`](models/model.joblib)
+(KMeans + `OrdinalEncoder` + tuned `LGBMRegressor` + the zone-hour profile
+lookup + the taxi-zone-to-pickup-zone map), so the API works right after
+cloning — no data download is needed to serve predictions, only to
+retrain.
 
-### Baselines
-
-Measured on the same chronological test split as the served model: the
-last 38 days of the 2016 data, one row per `(pickup_zone, hour, date)`,
-18,240 rows. Each baseline uses only the training days, except seasonal
-naive and persistence, which look back 7 days and 1 day.
-
-| Predictor | MAE | RMSE |
-|---|---:|---:|
-| Served model (LightGBM, zone + hour) | 4.558 | 6.779 |
-| Zone × hour training mean | 4.558 | 6.779 |
-| **Zone × hour × weekday training mean** | **3.597** | **5.252** |
-| Seasonal naive (same zone and hour, 7 days earlier) | 4.736 | 6.898 |
-| Persistence (same zone and hour, 1 day earlier) | 5.324 | 8.004 |
-
-A day-block bootstrap (2,000 resamples of test days) gives a 95% interval
-of 4.25–4.91 for the model's MAE and 4.52–4.99 for seasonal naive, so
-those two overlap. The served model is a learned zone × hour average: it
-stays within 0.03 rides of that mean on every test row. The weekday
-average, with no ML at all, is 21% better, which is the target for adding
-day of week to the model.
-
-**API:**
+### API
 
 - `GET /health` — also says which model is served: `model_source` is
   `registry` (the version promoted in MLflow, with its `model_version`) or
@@ -253,8 +234,106 @@ day of week to the model.
   that hour (optionally `&date=YYYY-MM-DD`), for the driver-guidance use
   case described below
 
-With the committed model the date changes nothing: zone 5 at 18:00 is
-19.63 rides on a Monday and on a Saturday.
+The date now changes the answer. With the committed model, the Midtown
+point in the examples below (`lat` 40.75, `lng` -73.98, pickup zone 19) at
+18:00 is 1,196 rides on Monday 14 December 2026 and 1,298 on Saturday the
+19th; zone 2 (East Village, Union Square, Gramercy) goes from 567 to 851.
+
+### Baselines
+
+`uv run ride-demand-baselines` scores the model and every baseline on the
+same rows — one per pickup zone, hour and date of September and October
+2026, 29,280 rows — with the same zones. The averages use the same 12
+training months as the model.
+
+| Predictor | MAE | 95% interval | RMSE | WAPE |
+|---|---:|---:|---:|---:|
+| Model (LightGBM: zone, hour, day of week) | 45.47 | 42.59–48.72 | 81.27 | 16.3% |
+| Zone × hour mean | 74.53 | 70.00–79.83 | 145.00 | 26.8% |
+| **Zone × hour × weekday mean** | **45.37** | 42.48–48.61 | **81.22** | **16.3%** |
+| Zone × hour × weekday mean, last training month only | 63.48 | 58.74–68.53 | 118.20 | 22.8% |
+| *Seasonal naive (same zone and hour, 7 days earlier)* | 41.70 | 37.23–46.40 | 82.99 | 15.0% |
+| *Persistence (same zone and hour, 1 day earlier)* | 65.26 | 57.84–72.94 | 146.13 | 23.4% |
+
+The two rows in italics look back into the two months the TLC has not
+published yet when a prediction is made, so the service could not compute
+them. They show what fresher data would be worth, not what the model
+should already be beating. Intervals are a day-block bootstrap: 2,000
+resamples of the 61 test days.
+
+What the table says:
+
+- **Day of week does what it was added for.** The model's MAE is 39% below
+  the zone × hour mean (29.1 rides lower; 95% interval of the difference
+  25.0–33.3).
+- **The model does not beat a weekday average.** It is 0.11 rides higher
+  (0.08–0.13), which is 0.2%. Its inputs are zone, hour and weekday, so a
+  value per zone, hour and weekday is the most it can learn, and it has
+  learned that: row by row its prediction differs from the average by 1.7
+  rides on average and 12 at most, on a mean count of 278. The no-ML average
+  would serve the same forecasts.
+- **Fresher data would be worth more than a better model.** Seasonal naive
+  is 8% lower in MAE, though the interval of the difference (−8.3 to +1.4)
+  includes zero and its RMSE is higher. In October alone it is far ahead
+  (33.6 against 44.0), because it follows the level of demand and the model
+  cannot.
+
+Where the error is, from the same predictions broken down
+(`baselines.compare_baselines` returns them row by row):
+
+- **Level.** Nothing in the model's inputs says whether demand is rising.
+  Over the two months it predicted 6.7% fewer rides than happened, and 10%
+  fewer in October.
+- **Holidays.** Labor Day (Monday 7 September) is the worst day at 42%
+  WAPE, the five days before it are at 23–30%, and Halloween is at 26%. The
+  median day is at 15%.
+- **Quiet zones.** The 13 busiest pickup zones, with 91% of rides, are at
+  11–20% WAPE. The two quietest, each with under 0.5% of rides, are at
+  81–90%.
+- **Time of day.** 11–14% from 10:00 to 18:00, 22–24% from midnight to
+  06:00.
+
+### How the settings were chosen
+
+All on test months March–August 2026 (`--end-month 2026-08`), each with a
+two-month gap after its training window. WAPE, lower is better:
+
+| Training window (20 zones) | 1 month | 3 | 6 | **12** | 24 |
+|---|---:|---:|---:|---:|---:|
+| `ride-demand-backtest` | 19.20% | 18.49% | 17.25% | **16.88%** | 17.19% |
+
+| Pickup zones (12-month window) | 10 | **20** | 30 | 40 |
+|---|---:|---:|---:|---:|
+| `ride-demand-backtest --zones` | 15.49% | **16.88%** | 17.63% | 18.28% |
+
+- **Window: 12 months.** It was also the best at 10, 30 and 40 zones when
+  the full grid was run before tuning.
+- **Zones: 20, kept as a product choice.** No score picks a count on TLC
+  data. Error as a share of rides rises with the count, as it must when the
+  same rides are split more finely. The silhouette score
+  (`ride-demand-validate-k`) only rises with it too, because the points
+  being clustered are 263 zone centres rather than raw coordinates. At 20
+  the quietest zone still has about 0.5% of pickups; at 40 it has 0.1%.
+- **Hyperparameters: best of 30 random configurations**
+  (`ride-demand-tune`), WAPE 16.88% against 17.20% for the notebook's 2016
+  values. The ten best trials are within 0.06 points of each other and all
+  are large models. On these six months the weekday average scores 16.65%,
+  so tuning narrowed the gap to it without closing it.
+
+The tables use the final hyperparameters. Window and zone count were first
+chosen with the notebook's values, then the hyperparameters were tuned at
+that window; neither table changed its order afterwards.
+
+### Before the retrain
+
+The first served model was trained on the first 145 days of the 2016 Kaggle
+data, on zone and hour only. On its 38-day test split (18,240 rows) it
+scored MAE 4.558, the same as the zone × hour training mean to three
+decimals, and it stayed within 0.03 rides of that mean on every row. A
+zone × hour × weekday average scored 3.597, 21% better. That result is why
+the API takes a date and the model now uses day of week. The retrain closes
+that gap; it does not reverse it. The 2016 model is in the git history of
+`models/model.joblib`.
 
 ## Stack
 
@@ -293,8 +372,8 @@ network calls.
 
 ## Running the service
 
-A trained artifact is already committed, so this works without the Kaggle
-dataset:
+A trained artifact is already committed, so this works without downloading
+any data:
 
 ```bash
 uv sync
@@ -306,7 +385,7 @@ curl -X POST localhost:8000/predict -H 'Content-Type: application/json' \
   -d '{"pickup_zone": 5, "hour": 18}'
 
 curl -X POST localhost:8000/predict -H 'Content-Type: application/json' \
-  -d '{"lat": 40.75, "lng": -73.98, "hour": 18}'
+  -d '{"lat": 40.75, "lng": -73.98, "hour": 18, "date": "2026-12-19"}'
 
 curl 'localhost:8000/rankings?hour=18&top_n=10'
 ```
@@ -325,25 +404,41 @@ uv run ride-demand-ingest  # downloads the monthly files not yet in data/raw/tlc
 uv run ride-demand-train   # trains on the latest 12 months, writes models/model.joblib
 ```
 
-> **This overwrites the documented model.** The metrics, baselines and
-> curl outputs in this README all describe the committed 2016 model. To
-> experiment without replacing it, point `RDF_MODEL_PATH` at another file.
+> **This replaces the documented model.** The example outputs in this
+> README come from the committed model, trained on November 2025–October
+> 2026. To experiment without replacing it, point `RDF_MODEL_PATH` at
+> another file. Pickup zone numbers also change with a retrain: the zones
+> are clustered again on each training window, so zone 5 of one model is
+> not zone 5 of the next.
 
 Ingestion fetches about 60 MB per month and only what is missing, so it is
 safe to re-run; `--start` and `--end` (as `YYYY-MM`) choose the range. The
 TLC publishes about two months late, so the newest months are reported as
 not published yet. Training evaluates with the same two-month gap between
 its data and the test month, and skips evaluation when there isn't enough
-history for that. It replaces the committed model, which until then is the
-one trained on the 2016 data.
+history for that.
 
-Checks that justify the pipeline's settings, each scored on recent TLC
-months:
+Checks that justify the pipeline's settings and its reported score, each
+run on recent TLC months:
 
 ```bash
 uv run ride-demand-backtest    # training-window lengths and zone counts
 uv run ride-demand-validate-k  # number of pickup zones on the latest window
 uv run ride-demand-tune        # random search over LightGBM hyperparameters
+uv run ride-demand-baselines   # the model against naive baselines, with intervals
+```
+
+Each takes `--end-month YYYY-MM` and ignores the months after it. Choosing
+settings with a cutoff a few months back keeps the newest months unseen for
+the baselines table. To reproduce the numbers in this README:
+
+```bash
+uv run ride-demand-ingest --start 2024-02 --end 2026-10   # 33 months, about 2 GB
+uv run ride-demand-backtest --windows 1 3 6 12 24 --end-month 2026-08
+uv run ride-demand-backtest --windows 12 --zones 10 20 30 40 --end-month 2026-08
+uv run ride-demand-tune --end-month 2026-08               # about half an hour; the
+                                                          # adopted set is now "current"
+uv run ride-demand-baselines --end-month 2026-10
 ```
 
 ### Tracking, promotion and the local stack
@@ -395,9 +490,9 @@ Configuration is via environment variables:
 | `RDF_METRICS_PATH`, `RDF_PROMOTION_PATH` | `models/metrics.json`, `models/promotion.json` | Latest evaluation metrics and promotion decision, for DVC |
 
 The staleness check is passive — it logs, and never blocks startup or
-requests. The committed artifact was trained on 2026-09-06 against a
-fixed 2016 dataset, so it will trip the default threshold; that's
-expected until a model trained on current data replaces it. Raise the
+requests. The committed artifact was trained on 2026-12-09 on data through
+October 2026. Retraining is a manual step, so it passes the default
+threshold a month later and stays past it until the next retrain. Raise the
 variable to silence it.
 
 ## Project structure
@@ -409,7 +504,8 @@ variable to silence it.
 │   │                 # files, for training) — both gitignored
 │   └── processed/    # agg_train.csv / agg_test.csv, generated by the notebook
 ├── models/
-│   └── model.joblib  # committed, trained artifact backing the API
+│   ├── model.joblib  # committed, trained artifact backing the API
+│   └── metrics.json  # its training run's evaluation
 ├── notebooks/
 │   └── ride_demand_forecasting.ipynb
 ├── src/ride_demand_forecasting/
@@ -418,6 +514,7 @@ variable to silence it.
 │   ├── zones.py                              # TLC zone IDs to centre points
 │   ├── train.py                              # training entry point
 │   ├── validation.py                         # backtest, validate-k and tune commands
+│   ├── baselines.py                          # the model against naive baselines
 │   ├── tracking.py, registry.py              # MLflow runs and the model registry
 │   ├── promote.py                            # the promotion rule and command
 │   ├── inference.py                          # loads the artifact, serves predictions
@@ -438,39 +535,55 @@ variable to silence it.
 | 1 | EDA, zone clustering, baseline XGBoost demand model, deployment strategy, A/B test design | Done |
 | 2 | Productionized service — FastAPI, Docker, tests, CI | Done |
 | 3 | Notebook research extensions — recency features, time-series baselines, weather/holiday | Done |
-| 4 | Move the service to current monthly TLC data | Ingestion, rolling-window training, MLflow tracking, registry promotion and a DVC pipeline merged; served model is still the 2016 one, not yet retrained on TLC data |
-| — | A `date` input with day of week, the 21% baseline gap above | API and training merged; no effect until a model trained with day of week is promoted |
-| — | Train on TLC data, re-check `k` and hyperparameters, promote | Next |
+| 4 | Move the service to current monthly TLC data | Done — ingestion, rolling-window training, settings re-checked on TLC data, model trained through October 2026 and committed; MLflow tracking, registry promotion and a DVC pipeline in place |
+| — | A `date` input with day of week | Done — 39% below the zone × hour mean, level with the weekday average |
+| — | Register and promote the committed model on a running MLflow stack | Next — it was trained without an MLflow server, so the registry has no version of it |
+| — | Inputs a weekday average cannot use: demand level, holidays | Open — where the remaining error is (see [Baselines](#baselines)) |
 | — | Stateful serving for recency features | Deferred — needs a state store the service doesn't have yet |
-| — | Weather at serving time, an `is_holiday` input, real-time streaming | Not planned — see Limitations |
+| — | Weather at serving time, real-time streaming | Not planned — see Limitations |
 
 ## Limitations
 
 - **Public data as a structural analog, not the original dataset** — same
-  shape (timestamped pickup/dropoff coordinates), different city, and no
-  fare data (trip duration stands in for ride value throughout — see the
-  note at the top of the notebook).
-- **The served model ignores the date** — the API takes a date and passes
-  day of week, but the committed model was trained without it, so it
-  cannot tell a Monday from a Saturday. A zone × hour × weekday average
-  alone cuts MAE by 21% (4.558 → 3.597, see [Baselines](#baselines));
-  whether a model trained with day of week matches or beats that is
-  untested until one is trained. The notebook's recency extension (~20%)
-  adds day of week together with lags, so it does not show that lags or a
-  stateful service add much beyond day of week; that is still untested.
-- **Weather and holidays stay out of the service** — the notebook's
-  weather result is negative but confounded (one blizzard, all of it in
-  the training window), and using weather for real would need a live
-  forecast dependency. The API now takes the `date` a holiday flag would
-  need, but its small gain rests on one holiday in the test window, which
-  is thin evidence for adding it.
+  shape (timestamped pickups and dropoffs), different city, and no fare
+  data in the notebook (trip duration stands in for ride value throughout —
+  see the note at the top of the notebook). The service's data is yellow
+  taxis only: street hails, concentrated in Manhattan and at the airports.
+  App-based ride-hailing trips are published separately by the TLC and are
+  not in it.
+- **The model is a learned weekday average** — it matches a zone × hour ×
+  weekday mean to within 0.2% and does not beat it
+  ([Baselines](#baselines)). LightGBM adds nothing here that the average
+  doesn't already give; it will only earn its place with inputs the average
+  cannot use.
+- **No sense of level** — nothing tells the model whether demand is rising
+  or which season it is. It under-predicted September–October 2026 by 6.7%
+  in total. The notebook's recency extension points the same way, but lags
+  need a stateful service and data fresher than the TLC's two-month delay.
+- **Holidays are the worst days** — Labor Day 2026 scores 42% WAPE against
+  a median day's 15%. The API already takes the `date` a holiday flag would
+  need; the flag is not built. The notebook's evidence for it was thin (one
+  holiday in its test window); this is one more holiday, not a study.
+- **Quiet zones are forecast badly** — the two quietest of the 20 pickup
+  zones, each under 0.5% of rides, are at 81–90% WAPE. Rankings between
+  busy zones are the reliable part.
+- **Zone numbers are not stable** — pickup zones are clustered again at
+  every retrain, so a zone number means something only for one model. A
+  client should send coordinates, or re-read the zones after a retrain.
+- **Two held-out months** — the reported score covers September and October
+  2026. Other seasons were only seen while choosing settings (March–August
+  2026, WAPE 16.9% after tuning), where July and August were the hardest
+  months.
+- **Weather stays out of the service** — the notebook's weather result is
+  negative but confounded (one blizzard, all of it in the training window),
+  and using weather for real would need a live forecast dependency.
 - **Batch retraining only** — no scheduled retraining/CD pipeline yet (the
   notebook's deployment strategy section sketches an Airflow-based one);
-  `dvc repro` (ingest → train → promote) is a manual step for now.
-- **~6 months of data, one city** — the Kaggle dataset spans January-June
-  2016 only, so seasonal patterns outside that window (e.g. summer, winter
-  holidays) are untested; the ~5-week test window is standard for a
-  chronological split but is itself drawn from that same limited span.
+  `dvc repro` (ingest → train → promote) is a manual step for now, and the
+  committed model has not been through the registry.
+- **The notebook rests on ~6 months of 2016 data** — January to June only,
+  so its EDA and model comparisons say nothing about other seasons; its
+  ~5-week test window is drawn from that same span.
 
 ## License
 
