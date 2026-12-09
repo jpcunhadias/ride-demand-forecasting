@@ -272,11 +272,12 @@ What the table says:
   learned that: row by row its prediction differs from the average by 1.7
   rides on average and 12 at most, on a mean count of 278. The no-ML average
   would serve the same forecasts.
-- **Fresher data would be worth more than a better model.** Seasonal naive
-  is 8% lower in MAE, though the interval of the difference (−8.3 to +1.4)
-  includes zero and its RMSE is higher. In October alone it is far ahead
-  (33.6 against 44.0), because it follows the level of demand and the model
-  cannot.
+- **Fresher data is not a clear win either.** Seasonal naive is 8% lower in
+  MAE on these two months, but the interval of the difference (−8.3 to
+  +1.4) includes zero, its RMSE is higher, and on the six selection months
+  it was the other way round (44.2 against 42.1 for the model). It wins
+  when the level of demand shifts, as in October (33.6 against 44.0), and
+  loses when it doesn't.
 
 Where the error is, from the same predictions broken down
 (`baselines.compare_baselines` returns them row by row):
