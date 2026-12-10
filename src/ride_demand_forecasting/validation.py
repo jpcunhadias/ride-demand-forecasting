@@ -4,6 +4,10 @@ hyperparameters to use.
 
 Neither changes anything on its own - they print a comparison, and the chosen values
 are then set in `config.py`.
+
+Each takes an `end_month`: months after it are left out entirely. Choosing settings
+with it set a few months back keeps the newest months unseen, so the score reported
+for the chosen settings isn't one they were picked to look good on.
 """
 
 import argparse
@@ -47,10 +51,15 @@ logger = logging.getLogger(__name__)
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
 
-def _months_on_disk(data_dir: Path) -> list[pd.Period]:
+def months_on_disk(data_dir: Path, end_month: pd.Period | None = None) -> list[pd.Period]:
+    """The ingested months, oldest first, up to and including `end_month` if given."""
     available = available_months(data_dir)
     if not available:
         raise FileNotFoundError(f"No TLC trip files in {data_dir} - run `ride-demand-ingest`")
+    if end_month is not None:
+        available = [month for month in available if month <= end_month]
+        if not available:
+            raise FileNotFoundError(f"No TLC trip files in {data_dir} up to {end_month}")
     return available
 
 
@@ -60,6 +69,7 @@ def backtest(
     zone_counts: Sequence[int] = (N_PICKUP_ZONES,),
     n_test_months: int = TLC_BACKTEST_TEST_MONTHS,
     gap_months: int = TLC_EVAL_GAP_MONTHS,
+    end_month: pd.Period | None = None,
 ) -> pd.DataFrame:
     """Score each training-window length and pickup-zone count on each of the most
     recent test months.
@@ -76,7 +86,7 @@ def backtest(
     Returns one row per (window, zone count, test month) that could be run.
     """
     data_dir = Path(data_dir)
-    available = _months_on_disk(data_dir)
+    available = months_on_disk(data_dir, end_month)
     on_disk = set(available)
     zone_centroids = pd.read_csv(data_dir / CENTROIDS_FILENAME)
     loaded: dict[pd.Period, pd.DataFrame] = {}
@@ -185,6 +195,7 @@ def validate_k(
     data_dir: str | Path = TLC_DATA_DIR,
     k_values: Sequence[int] = PICKUP_ZONE_CANDIDATES,
     window_months: int = TLC_TRAIN_WINDOW_MONTHS,
+    end_month: pd.Period | None = None,
 ) -> pd.DataFrame:
     """Cluster the latest training window's pickups into each candidate number of zones.
 
@@ -193,7 +204,7 @@ def validate_k(
     gives the model almost nothing to learn from.
     """
     data_dir = Path(data_dir)
-    available = _months_on_disk(data_dir)
+    available = months_on_disk(data_dir, end_month)
     zone_centroids = pd.read_csv(data_dir / CENTROIDS_FILENAME)
     # The same calendar window training would use, so the zone count is judged on
     # exactly the pickups the model's zones are fit on.
@@ -244,6 +255,7 @@ def tune(
     gap_months: int = TLC_EVAL_GAP_MONTHS,
     n_zones: int = N_PICKUP_ZONES,
     seed: int = RANDOM_STATE,
+    end_month: pd.Period | None = None,
 ) -> pd.DataFrame:
     """Random search over LightGBM hyperparameters, scored the way the model is used.
 
@@ -258,7 +270,7 @@ def tune(
     margin is small.
     """
     data_dir = Path(data_dir)
-    available = _months_on_disk(data_dir)
+    available = months_on_disk(data_dir, end_month)
     zone_centroids = pd.read_csv(data_dir / CENTROIDS_FILENAME)
     loaded: dict[pd.Period, pd.DataFrame] = {}
 
@@ -306,6 +318,15 @@ def tune(
     return pd.DataFrame(rows).sort_values("wape", kind="stable").reset_index(drop=True)
 
 
+def add_end_month_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--end-month",
+        type=pd.Period,
+        default=None,
+        help="ignore months after this one, as YYYY-MM (default: use every month on disk)",
+    )
+
+
 def backtest_main() -> None:
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     parser = argparse.ArgumentParser(
@@ -331,9 +352,15 @@ def backtest_main() -> None:
         default=TLC_BACKTEST_TEST_MONTHS,
         help="how many of the most recent months to test on (default: %(default)s)",
     )
+    add_end_month_argument(parser)
     args = parser.parse_args()
 
-    results = backtest(windows=args.windows, zone_counts=args.zones, n_test_months=args.test_months)
+    results = backtest(
+        windows=args.windows,
+        zone_counts=args.zones,
+        n_test_months=args.test_months,
+        end_month=args.end_month,
+    )
     if results.empty:
         raise SystemExit(
             "Nothing to compare: no test month has a full training window before it on disk. "
@@ -361,9 +388,10 @@ def validate_k_main() -> None:
         default=list(PICKUP_ZONE_CANDIDATES),
         help="numbers of zones to try (default: %(default)s)",
     )
+    add_end_month_argument(parser)
     args = parser.parse_args()
 
-    results = validate_k(k_values=args.k)
+    results = validate_k(k_values=args.k, end_month=args.end_month)
     print(results.to_string(index=False, float_format="%.4f"))
     if not results.empty:
         best = results.loc[results["silhouette"].idxmax()]
@@ -387,10 +415,13 @@ def tune_main() -> None:
         default=TLC_BACKTEST_TEST_MONTHS,
         help="how many of the most recent months to score on (default: %(default)s)",
     )
+    add_end_month_argument(parser)
     args = parser.parse_args()
 
     try:
-        results = tune(n_trials=args.trials, n_test_months=args.test_months)
+        results = tune(
+            n_trials=args.trials, n_test_months=args.test_months, end_month=args.end_month
+        )
     except ValueError as error:
         raise SystemExit(str(error)) from error
     table = results.drop(columns="params").head(10)

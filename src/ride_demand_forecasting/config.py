@@ -13,10 +13,13 @@ NYC_LAT_MAX = 40.9176
 NYC_LNG_MIN = -74.2588
 NYC_LNG_MAX = -73.7002
 
-# Validated via elbow/silhouette analysis on pickup coordinates (see the notebook's
-# "Validating the Number of Pickup Zones" section) - highest silhouette score of the
-# k=10..80 range tested, replacing the original k=40 visual heuristic. That was on the
-# 2016 data's raw coordinates; it still needs re-validating on TLC zone centre points.
+# Chosen on the 2016 data's raw pickup coordinates, where the silhouette score peaked at
+# 20 (see the notebook's "Validating the Number of Pickup Zones" section). On TLC data
+# no score picks a count: with 263 zone centre points instead of raw coordinates the
+# silhouette only rises with k (`ride-demand-validate-k`), and error as a share of rides
+# rises with it too, as it must when the same rides are split more finely
+# (`ride-demand-backtest --zones`). 20 is kept as the resolution the service offers; at
+# that count the quietest zone still has about 0.5% of pickups.
 N_PICKUP_ZONES = 20
 RANDOM_STATE = 42
 
@@ -32,15 +35,18 @@ FEATURE_ORDER = [
 # TLC timestamps are New York local time, so "today" for a request with no date is too.
 SERVICE_TIMEZONE = "America/New_York"
 
-# LightGBM hyperparameters tuned via RandomizedSearchCV + TimeSeriesSplit on the
-# day-level dataset (see the notebook's "Model Validation" section) - LightGBM edged
-# out an identically-tuned XGBoost (MAE 4.626 vs. 4.627) on the same feature set.
+# The best of 30 random configurations from `ride-demand-tune --end-month 2026-08`,
+# scored on March-August 2026 with a 12-month window: WAPE 16.88%, against 17.20% for
+# the notebook's 2016 values it replaces. The ten best trials are within 0.06 points of
+# each other, and all of them are large - what they share is enough capacity to give
+# every zone, hour and weekday its own value.
 LGBM_PARAMS: dict[str, Any] = {
-    "n_estimators": 187,
-    "num_leaves": 114,
-    "learning_rate": 0.055238410897498764,
-    "subsample": 0.6571467271687763,
-    "colsample_bytree": 0.6624074561769746,
+    "n_estimators": 499,
+    "num_leaves": 204,
+    "learning_rate": 0.07316546103890087,
+    "subsample": 0.882066151450534,
+    "subsample_freq": 1,
+    "colsample_bytree": 0.9122916124087872,
 }
 
 # NYC TLC yellow taxi trip records (one Parquet file per month, published roughly two
@@ -66,7 +72,9 @@ TLC_MAX_SPEED_MPH = 70
 # blizzard in the notebook still reached about a fifth of a normal day.
 TLC_MIN_DAILY_SHARE_OF_MEDIAN = 0.05
 
-# Each training run uses the most recent months up to this many.
+# Each training run uses the most recent months up to this many. Of 1, 3, 6, 12 and 24
+# months, 12 had the lowest error on March-August 2026 at every zone count tried
+# (`ride-demand-backtest --end-month 2026-08`).
 TLC_TRAIN_WINDOW_MONTHS = 12
 # Trip data arrives about two months late, so a model is always serving predictions at
 # least that far past the end of its training data. Evaluation leaves the same distance

@@ -101,6 +101,44 @@ def test_validation_commands_fail_clearly_when_nothing_is_ingested(tmp_path: Pat
         validate_k(data_dir=tmp_path)
 
 
+def test_end_month_hides_later_months_from_every_check(
+    tlc_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    july = pd.Period("2026-07", freq="M")
+    loaded_months: set[str] = set()
+
+    def spy(months, *args, **kwargs):
+        loaded_months.update(str(month) for month in months)
+        return load_months(months, *args, **kwargs)
+
+    monkeypatch.setattr(validation, "load_months", spy)
+
+    backtested = backtest(
+        data_dir=tlc_data_dir, windows=(1,), zone_counts=(5,), n_test_months=1, end_month=july
+    )
+    validate_k(data_dir=tlc_data_dir, k_values=[3], window_months=2, end_month=july)
+    with monkeypatch.context() as patch:
+        patch.setattr(validation, "sample_lgbm_params", small_lgbm_params)
+        tuned = tune(
+            data_dir=tlc_data_dir,
+            n_trials=1,
+            n_test_months=1,
+            window_months=2,
+            n_zones=5,
+            end_month=july,
+        )
+
+    # July is the newest month any of them may touch; August is on disk and unread.
+    assert backtested["test_month"].tolist() == ["2026-07"]
+    assert (tuned["folds"] == 1).all()
+    assert max(loaded_months) == "2026-07"
+
+
+def test_end_month_before_any_data_fails_clearly(tlc_data_dir: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="up to 2026-01"):
+        backtest(data_dir=tlc_data_dir, end_month=pd.Period("2026-01", freq="M"))
+
+
 def test_backtest_compares_zone_counts_on_the_same_windows(tlc_data_dir: Path) -> None:
     # 30 synthetic taxi zones, so 40 pickup zones can't be formed and is skipped.
     results = backtest(

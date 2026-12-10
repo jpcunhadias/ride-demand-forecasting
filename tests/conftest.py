@@ -1,5 +1,5 @@
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import shapefile
 
+from ride_demand_forecasting.config import LGBM_PARAMS
 from ride_demand_forecasting.ingest import CENTROIDS_FILENAME, trip_path
 from ride_demand_forecasting.train import save_artifact, train
 
@@ -15,6 +16,30 @@ WGS84_PRJ = (
     'SPHEROID["WGS_1984",6378137.0,298.257223563]],'
     'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]'
 )
+
+TEST_LGBM_PARAMS = {
+    "n_estimators": 60,
+    "num_leaves": 31,
+    "learning_rate": 0.1,
+    "subsample": 0.8,
+    "subsample_freq": 1,
+    "colsample_bytree": 0.9,
+    # The synthetic data is small enough that threads cost more than they save.
+    "n_jobs": 1,
+}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def small_model() -> Iterator[None]:
+    """The tests check how the pipeline behaves, not how well it forecasts, so they fit
+    a model a fraction of the size of the configured one. The dict is changed in place
+    because every module that imported `LGBM_PARAMS` holds the same object."""
+    configured = dict(LGBM_PARAMS)
+    LGBM_PARAMS.clear()
+    LGBM_PARAMS.update(TEST_LGBM_PARAMS)
+    yield
+    LGBM_PARAMS.clear()
+    LGBM_PARAMS.update(configured)
 
 
 def _square(x: float, y: float, size: float, clockwise: bool = True) -> list[list[float]]:
